@@ -59,7 +59,12 @@ async function ensureSchema(env) {
     // Близкие, которых владелец пригласил. У каждого свой архив: сообщения хранятся по owner_id.
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS members (user_id INTEGER PRIMARY KEY, name TEXT, added_at INTEGER)`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS invites (code TEXT PRIMARY KEY, created_at INTEGER, used_by INTEGER, used_at INTEGER)`),
+    // Настройки уведомлений: общий режим и правила для отдельных людей. У каждого свои.
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS prefs (owner_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'all')`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS rules (owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, chat_name TEXT, rule TEXT NOT NULL, PRIMARY KEY (owner_id, chat_id))`),
   ]);
+  // Новая колонка: 1 — сообщение владельца (нужно для контекста). В старой базе её нет, добавляем один раз.
+  try { await env.DB.prepare(`ALTER TABLE msgs ADD COLUMN from_me INTEGER NOT NULL DEFAULT 0`).run(); } catch (e) { /* уже есть */ }
   schemaReady = true;
 }
 
@@ -207,33 +212,57 @@ async function onMessage(m, env) {
   const conn = await getConn(env, m.business_connection_id);
   if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
+  const mine = !!(m.from && m.from.id === owner);
 
-  if (m.from && m.from.id === owner) {
+  if (mine) {
     // Владелец ответил на сообщение собеседника с медиа, которого у нас нет. Обычно это исчезающее фото или видео:
     // такие сообщения не приходят боту сами по себе, но приходят вложенными в ответ.
+    // Копию присылаем всегда, даже в тихом режиме: владелец сам об этом попросил, ответив на сообщение.
     const r = m.reply_to_message;
-    if (!r || !r.from || r.from.id === owner) return;
-    const [type, fileId] = mediaOf(r);
-    if (!fileId) return;
-    const have = await getRow(env, owner, m.chat.id, r.message_id);
-    if (have && have.file_id) return;
-    await saveMessage(env, owner, r, m.chat, 'onetime');
-    await sendMedia(env, owner, type, fileId, `<b>Исчезающее</b> · ${esc(chatName(m.chat))}` + quote(textOf(r)));
-    return;
+    if (r && r.from && r.from.id !== owner) {
+      const [type, fileId] = mediaOf(r);
+      const have = fileId ? await getRow(env, owner, m.chat.id, r.message_id) : null;
+      if (fileId && !(have && have.file_id)) {
+        await saveMessage(env, owner, r, m.chat, 'onetime', false);
+        await sendMedia(env, owner, type, fileId, `<b>Исчезающее</b> · ${esc(chatName(m.chat))}` + quote(textOf(r)));
+      }
+    }
   }
-  await saveMessage(env, owner, m, m.chat, 'normal');
+  if ((await getRule(env, owner, m.chat.id)) === 'ignore') return; // с этим человеком переписку не сохраняем
+  // Свои сообщения тоже храним: они нужны, чтобы показать удалённое в контексте разговора.
+  await saveMessage(env, owner, m, m.chat, 'normal', mine);
 }
 
-async function saveMessage(env, owner, m, chat, status) {
+async function saveMessage(env, owner, m, chat, status, mine) {
   const [type, fileId] = mediaOf(m);
   const changed = status === 'normal' ? null : now();
-  await env.DB.prepare(`INSERT INTO msgs (owner_id, chat_id, msg_id, chat_name, from_name, text, media, file_id, date, status, changed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  await env.DB.prepare(`INSERT INTO msgs (owner_id, chat_id, msg_id, chat_name, from_name, text, media, file_id, date, status, changed_at, from_me)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(owner_id, chat_id, msg_id) DO UPDATE SET
         media = excluded.media, file_id = excluded.file_id,
         status = CASE WHEN msgs.status = 'normal' THEN excluded.status ELSE msgs.status END,
         changed_at = COALESCE(msgs.changed_at, excluded.changed_at)`)
-    .bind(owner, chat.id, m.message_id, chatName(chat), personName(m.from), textOf(m), type, fileId, m.date || now(), status, changed).run();
+    .bind(owner, chat.id, m.message_id, chatName(chat), personName(m.from), textOf(m), type, fileId, m.date || now(), status, changed, mine ? 1 : 0).run();
+}
+
+/* ===== Настройки уведомлений ===== */
+// Правило для человека: 'normal' — как обычно, 'important' — важный, 'silent' — без уведомлений, 'ignore' — не сохранять.
+async function getRule(env, owner, chatId) {
+  const r = await env.DB.prepare('SELECT rule FROM rules WHERE owner_id = ? AND chat_id = ?').bind(owner, chatId).first();
+  return r ? r.rule : 'normal';
+}
+// Режим: 'all' — обо всех, 'important' — только о важных, 'quiet' — без уведомлений, только архив.
+async function getMode(env, owner) {
+  const r = await env.DB.prepare('SELECT mode FROM prefs WHERE owner_id = ?').bind(owner).first();
+  return r ? r.mode : 'all';
+}
+async function shouldNotify(env, owner, chatId) {
+  const rule = await getRule(env, owner, chatId);
+  if (rule === 'ignore' || rule === 'silent') return false;
+  const mode = await getMode(env, owner);
+  if (mode === 'quiet') return false;
+  if (mode === 'important') return rule === 'important';
+  return true;
 }
 
 /* ===== Собеседник изменил сообщение ===== */
@@ -242,15 +271,22 @@ async function onEdited(m, env) {
   const conn = await getConn(env, m.business_connection_id);
   if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
-  if (m.from && m.from.id === owner) return;
+  if ((await getRule(env, owner, m.chat.id)) === 'ignore') return;
+  const mine = !!(m.from && m.from.id === owner);
   const row = await getRow(env, owner, m.chat.id, m.message_id);
-  if (!row) { await saveMessage(env, owner, m, m.chat, 'normal'); return; } // оригинал пришёл до подключения бота: сравнить не с чем
+  if (!row) { await saveMessage(env, owner, m, m.chat, 'normal', mine); return; } // оригинал пришёл до подключения бота: сравнить не с чем
   const newText = textOf(m);
   if (newText === row.text) return;
   const [type, fileId] = mediaOf(m);
+  if (mine) {
+    // Свои правки просто запоминаем, без уведомлений: так контекст показывает актуальный текст.
+    await env.DB.prepare('UPDATE msgs SET text = ?, media = COALESCE(?, media), file_id = COALESCE(?, file_id) WHERE id = ?').bind(newText, type, fileId, row.id).run();
+    return;
+  }
   await env.DB.prepare(`UPDATE msgs SET old_text = COALESCE(old_text, text), text = ?, media = COALESCE(?, media), file_id = COALESCE(?, file_id),
       status = CASE WHEN status = 'deleted' THEN status ELSE 'edited' END, changed_at = ? WHERE id = ?`)
     .bind(newText, type, fileId, now(), row.id).run();
+  if (!(await shouldNotify(env, owner, m.chat.id))) return;
   await tg(env, 'sendMessage', {
     chat_id: owner, parse_mode: 'HTML',
     text: cut(`<b>Изменено</b> · ${esc(row.chat_name)}\nБыло:${quote(row.text) || ' —'}\nСтало:${quote(newText) || ' —'}`, 4000),
@@ -271,14 +307,19 @@ async function onDeleted(d, env) {
     const res = await env.DB.prepare(q).bind(owner, d.chat.id, ...part).all();
     rows.push(...res.results);
   }
-  if (!rows.length) return; // этих сообщений у нас нет: они пришли до подключения бота или были сообщениями владельца
+  // Свои удалённые сообщения просто забываем: уведомлять о них незачем.
+  const own = rows.filter(r => r.from_me);
+  if (own.length) await env.DB.batch(own.map(r => env.DB.prepare('DELETE FROM msgs WHERE id = ?').bind(r.id)));
+  const theirs = rows.filter(r => !r.from_me);
+  if (!theirs.length) return; // этих сообщений у нас нет: они пришли до подключения бота
 
   const t = now();
-  await env.DB.batch(rows.map(r => env.DB.prepare(`UPDATE msgs SET status = 'deleted', changed_at = ? WHERE id = ?`).bind(t, r.id)));
+  await env.DB.batch(theirs.map(r => env.DB.prepare(`UPDATE msgs SET status = 'deleted', changed_at = ? WHERE id = ?`).bind(t, r.id)));
+  if (!(await shouldNotify(env, owner, d.chat.id))) return;
 
-  const who = esc(rows[0].chat_name || chatName(d.chat));
-  const texts = rows.filter(r => !r.file_id && r.text);
-  const files = rows.filter(r => r.file_id);
+  const who = esc(theirs[0].chat_name || chatName(d.chat));
+  const texts = theirs.filter(r => !r.file_id && r.text);
+  const files = theirs.filter(r => r.file_id);
   if (texts.length) {
     const head = `<b>Удалено</b> · ${who}` + (texts.length > 1 ? ` · ${texts.length} сообщ.` : '');
     let body = head;
@@ -395,7 +436,7 @@ async function api(req, url, env) {
   if (path === '/api/state') {
     if (!allowed) return json({ bot, connected: false, foreign: !!admin });
     const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(owner).first();
-    const c = await env.DB.prepare(`SELECT status, COUNT(*) AS n FROM msgs WHERE owner_id = ? GROUP BY status`).bind(owner).all();
+    const c = await env.DB.prepare(`SELECT status, COUNT(*) AS n FROM msgs WHERE owner_id = ? AND from_me = 0 GROUP BY status`).bind(owner).all();
     const counts = { deleted: 0, edited: 0, onetime: 0, normal: 0 };
     for (const r of c.results) counts[r.status] = r.n;
     return json({ bot, connected: !!on, owner: true, admin: isAdmin, counts, keepDays: KEEP_DAYS });
@@ -424,9 +465,49 @@ async function api(req, url, env) {
       env.DB.prepare('DELETE FROM members WHERE user_id = ?').bind(user_id),
       env.DB.prepare('UPDATE conns SET enabled = -1 WHERE user_id = ?').bind(user_id),
       env.DB.prepare('DELETE FROM msgs WHERE owner_id = ?').bind(user_id),
+      env.DB.prepare('DELETE FROM prefs WHERE owner_id = ?').bind(user_id),
+      env.DB.prepare('DELETE FROM rules WHERE owner_id = ?').bind(user_id),
     ]);
     await tg(env, 'sendMessage', { chat_id: user_id, text: 'Владелец бота закрыл вам доступ к Echo. Ваш архив удалён. Отключите бота в Настройки → Автоматизация чатов.' });
     return json({ ok: true });
+  }
+
+  if (path === '/api/prefs' && req.method === 'GET') {
+    const chats = (await env.DB.prepare(`SELECT chat_id, MAX(chat_name) AS chat_name, MAX(date) AS last FROM msgs
+        WHERE owner_id = ? GROUP BY chat_id ORDER BY last DESC LIMIT 200`).bind(owner).all()).results;
+    const rules = (await env.DB.prepare('SELECT chat_id, chat_name, rule FROM rules WHERE owner_id = ?').bind(owner).all()).results;
+    const byId = new Map(chats.map(c => [c.chat_id, { ...c, rule: 'normal' }]));
+    for (const r of rules) {
+      if (byId.has(r.chat_id)) byId.get(r.chat_id).rule = r.rule;
+      else byId.set(r.chat_id, { chat_id: r.chat_id, chat_name: r.chat_name, last: 0, rule: r.rule });
+    }
+    return json({ mode: await getMode(env, owner), chats: [...byId.values()] });
+  }
+  if (path === '/api/prefs' && req.method === 'POST') {
+    const { mode } = await req.json();
+    if (!['all', 'important', 'quiet'].includes(mode)) return json({ error: 'bad_mode' }, 400);
+    await env.DB.prepare('INSERT INTO prefs (owner_id, mode) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET mode = excluded.mode').bind(owner, mode).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/rule' && req.method === 'POST') {
+    const { chat_id, rule, chat_name } = await req.json();
+    if (!chat_id || !['normal', 'important', 'silent', 'ignore'].includes(rule)) return json({ error: 'bad_rule' }, 400);
+    if (rule === 'normal') await env.DB.prepare('DELETE FROM rules WHERE owner_id = ? AND chat_id = ?').bind(owner, chat_id).run();
+    else await env.DB.prepare('INSERT INTO rules (owner_id, chat_id, chat_name, rule) VALUES (?, ?, ?, ?) ON CONFLICT(owner_id, chat_id) DO UPDATE SET rule = excluded.rule')
+      .bind(owner, chat_id, String(chat_name || '').slice(0, 100), rule).run();
+    // «Не сохранять» — стираем то, что уже накопилось по этому человеку.
+    if (rule === 'ignore') await env.DB.prepare('DELETE FROM msgs WHERE owner_id = ? AND chat_id = ?').bind(owner, chat_id).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/context') {
+    const id = Number(url.searchParams.get('id'));
+    const r = await env.DB.prepare('SELECT chat_id, msg_id FROM msgs WHERE id = ? AND owner_id = ?').bind(id, owner).first();
+    if (!r) return json({ error: 'not_found' }, 404);
+    const cols = 'id, msg_id, from_me, text, old_text, media, date, status';
+    const before = (await env.DB.prepare(`SELECT ${cols} FROM msgs WHERE owner_id = ? AND chat_id = ? AND msg_id < ? ORDER BY msg_id DESC LIMIT 5`).bind(owner, r.chat_id, r.msg_id).all()).results.reverse();
+    const self = await env.DB.prepare(`SELECT ${cols} FROM msgs WHERE id = ?`).bind(id).first();
+    const after = (await env.DB.prepare(`SELECT ${cols} FROM msgs WHERE owner_id = ? AND chat_id = ? AND msg_id > ? ORDER BY msg_id LIMIT 3`).bind(owner, r.chat_id, r.msg_id).all()).results;
+    return json({ items: [...before, self, ...after], focus: id });
   }
 
   if (path === '/api/rehook' && req.method === 'POST') {
@@ -459,7 +540,7 @@ async function api(req, url, env) {
     const kind = ['deleted', 'edited', 'onetime'].includes(url.searchParams.get('kind')) ? url.searchParams.get('kind') : 'deleted';
     const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
     const res = await env.DB.prepare(`SELECT id, chat_name, text, old_text, media, file_id IS NOT NULL AS has_file, date, changed_at
-        FROM msgs WHERE owner_id = ? AND status = ? ORDER BY changed_at DESC, id DESC LIMIT 40 OFFSET ?`)
+        FROM msgs WHERE owner_id = ? AND status = ? AND from_me = 0 ORDER BY changed_at DESC, id DESC LIMIT 40 OFFSET ?`)
       .bind(owner, kind, offset).all();
     return json({ items: res.results });
   }
