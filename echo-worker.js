@@ -72,8 +72,15 @@ async function getOwner(env) {
   if (env.OWNER_ID && Number(env.OWNER_ID)) return Number(env.OWNER_ID);
   return Number(await getSetting(env, 'owner_id')) || null;
 }
+// Подключение по его номеру. Если сервер его не знает (например, Telegram прислал сигнал о подключении,
+// когда сервер ещё не работал), спрашиваем у Telegram и записываем.
 async function getConn(env, id) {
   if (!id) return null;
+  const row = await env.DB.prepare('SELECT * FROM conns WHERE id = ?').bind(id).first();
+  if (row) return row;
+  const r = await tg(env, 'getBusinessConnection', { business_connection_id: id });
+  if (!r.ok) return null;
+  await onConnection(r.result, env);
   return env.DB.prepare('SELECT * FROM conns WHERE id = ?').bind(id).first();
 }
 async function getRow(env, owner, chat, msgId) {
@@ -103,19 +110,20 @@ async function webhookSecret(env) {
 // Сообщаем Telegram, куда присылать сообщения. Делается само при первом открытии адреса сервера
 // и повторяется, только если адрес сервера сменился.
 let hookChecked = false;
+const HOOK_VERSION = 'v2 '; // меняется, когда нужно заново отправить Telegram настройки вебхука
 async function ensureWebhook(origin, env, force) {
   if (hookChecked && !force) return true;
-  if (!force && await getSetting(env, 'hook_url') === `${origin}/webhook`) { hookChecked = true; return true; }
+  if (!force && await getSetting(env, 'hook_url') === HOOK_VERSION + `${origin}/webhook`) { hookChecked = true; return true; }
   const me = await tg(env, 'getMe');
   if (!me.ok) return me;
   await setSetting(env, 'bot_username', me.result.username);
   const hook = await tg(env, 'setWebhook', {
     url: `${origin}/webhook`,
     secret_token: await webhookSecret(env),
-    allowed_updates: ['message', 'business_connection', 'business_message', 'edited_business_message', 'deleted_business_messages'],
+    allowed_updates: [], // пустой список = все обычные типы событий, включая новые, если Telegram их добавит
   });
   if (!hook.ok) return hook;
-  await setSetting(env, 'hook_url', `${origin}/webhook`);
+  await setSetting(env, 'hook_url', HOOK_VERSION + `${origin}/webhook`);
   await setSetting(env, 'origin', origin);
   hookChecked = true;
   return true;
@@ -141,12 +149,15 @@ async function setup(url, env) {
 async function webhook(req, env) {
   if (req.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('forbidden', { status: 403 });
   const u = await req.json();
+  const kind = Object.keys(u).find(k => k !== 'update_id') || '?';
   try {
+    await setSetting(env, 'last_update', JSON.stringify({ kind, at: now() }));
     if (u.business_connection) await onConnection(u.business_connection, env);
     else if (u.business_message) await onMessage(u.business_message, env);
     else if (u.edited_business_message) await onEdited(u.edited_business_message, env);
     else if (u.deleted_business_messages) await onDeleted(u.deleted_business_messages, env);
     else if (u.message) await onBotChat(u.message, env);
+    else await setSetting(env, 'last_unknown', JSON.stringify({ kind, at: now() }));
     if (Math.random() < 0.02) await cleanup(env);
   } catch (e) {
     // Отвечаем Telegram «принято» даже при ошибке, иначе он будет присылать то же самое снова и снова.
@@ -155,13 +166,15 @@ async function webhook(req, env) {
   return new Response('ok');
 }
 
-/* ===== Подключение бота в «Телеграм для бизнеса» ===== */
+/* ===== Подключение бота (Настройки → Автоматизация чатов) ===== */
 
 async function onConnection(c, env) {
   const owner = await getOwner(env);
   if (owner && owner !== c.user.id) {
-    // Бот личный: чужие подключения не сохраняем.
-    if (c.is_enabled) await tg(env, 'sendMessage', { chat_id: c.user_chat_id, text: 'Этот бот личный и уже подключён к другому аккаунту. Отключите его в настройках «Телеграм для бизнеса».' });
+    // Бот личный: чужое подключение помечаем как заблокированное (enabled = -1), его сообщения не сохраняем.
+    await env.DB.prepare('INSERT INTO conns (id, user_id, enabled, date) VALUES (?, ?, -1, ?) ON CONFLICT(id) DO UPDATE SET enabled = -1')
+      .bind(c.id, c.user.id, c.date || now()).run();
+    if (c.is_enabled) await tg(env, 'sendMessage', { chat_id: c.user_chat_id, text: 'Этот бот личный и уже подключён к другому аккаунту. Отключите его в Настройки → Автоматизация чатов.' });
     return;
   }
   if (!owner) await setSetting(env, 'owner_id', c.user.id);
@@ -180,7 +193,7 @@ async function onConnection(c, env) {
 
 async function onMessage(m, env) {
   const conn = await getConn(env, m.business_connection_id);
-  if (!conn || !conn.enabled) return;
+  if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
 
   if (m.from && m.from.id === owner) {
@@ -215,7 +228,7 @@ async function saveMessage(env, owner, m, chat, status) {
 
 async function onEdited(m, env) {
   const conn = await getConn(env, m.business_connection_id);
-  if (!conn) return;
+  if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
   if (m.from && m.from.id === owner) return;
   const row = await getRow(env, owner, m.chat.id, m.message_id);
@@ -236,7 +249,7 @@ async function onEdited(m, env) {
 
 async function onDeleted(d, env) {
   const conn = await getConn(env, d.business_connection_id);
-  if (!conn) return;
+  if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
   const ids = d.message_ids || [];
   const rows = [];
@@ -276,13 +289,13 @@ async function onBotChat(m, env) {
   let text;
   if (owner && owner === m.from.id) {
     const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(m.from.id).first();
-    text = (on ? 'Echo работает и сохраняет ваши личные чаты. Архив: Kiri → Echo.' : 'Echo сейчас отключён. Чтобы включить, добавьте меня в Настройки → Телеграм для бизнеса → Чат-боты.')
+    text = (on ? 'Echo работает и сохраняет ваши личные чаты. Архив: Kiri → Echo.' : 'Echo сейчас отключён. Чтобы включить, добавьте меня в Настройки → Автоматизация чатов.')
       + `\n\nАдрес сервера для Kiri → Echo (нажмите, чтобы скопировать):\n<code>${esc(await getSetting(env, 'origin') || '')}</code>`;
   } else if (owner) {
     text = 'Этот бот личный.';
   } else {
     text = 'Echo сохраняет удалённые, изменённые и исчезающие сообщения из ваших личных чатов.\n\n'
-      + 'Как включить: Настройки → Телеграм для бизнеса → Чат-боты → добавьте этого бота. Нужен Telegram Premium.';
+      + 'Как включить: Настройки → Автоматизация чатов → добавьте этого бота.';
   }
   await tg(env, 'sendMessage', { chat_id: m.chat.id, text, parse_mode: 'HTML' });
 }
@@ -318,6 +331,30 @@ async function api(req, url, env) {
     return json({ bot, connected: !!on, owner: true, counts, keepDays: KEEP_DAYS });
   }
   if (owner !== user.id) return json({ error: 'not_owner' }, 403);
+
+  if (path === '/api/rehook' && req.method === 'POST') {
+    const r = await ensureWebhook(url.origin, env, true);
+    return json({ ok: r === true, error: r === true ? null : r.description || 'error' });
+  }
+  if (path === '/api/diag') {
+    const [me, wh] = await Promise.all([tg(env, 'getMe'), tg(env, 'getWebhookInfo')]);
+    const conns = (await env.DB.prepare('SELECT user_id, enabled, date FROM conns ORDER BY date DESC').all()).results;
+    const total = (await env.DB.prepare('SELECT COUNT(*) AS n FROM msgs').first()).n;
+    const parse = v => { try { return JSON.parse(v); } catch { return null; } };
+    return json({
+      secretary: me.ok ? !!me.result.can_connect_to_business : null,
+      webhook: wh.ok ? {
+        same: wh.result.url === `${url.origin}/webhook`,
+        pending: wh.result.pending_update_count || 0,
+        error: wh.result.last_error_message || null,
+        error_at: wh.result.last_error_date || null,
+      } : null,
+      last_update: parse(await getSetting(env, 'last_update')),
+      last_unknown: parse(await getSetting(env, 'last_unknown')),
+      conns: conns.map(c => ({ mine: c.user_id === owner, enabled: c.enabled, date: c.date })),
+      total,
+    });
+  }
 
   if (path === '/api/list') {
     const kind = ['deleted', 'edited', 'onetime'].includes(url.searchParams.get('kind')) ? url.searchParams.get('kind') : 'deleted';
