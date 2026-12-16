@@ -344,9 +344,36 @@ async function sendMedia(env, chatId, type, fileId, caption) {
   const method = { photo: 'sendPhoto', video: 'sendVideo', animation: 'sendAnimation', voice: 'sendVoice', video_note: 'sendVideoNote', audio: 'sendAudio', document: 'sendDocument', sticker: 'sendSticker' }[type];
   if (!method) return tg(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: caption });
   const noCaption = type === 'video_note' || type === 'sticker';
-  const r = await tg(env, method, noCaption ? { chat_id: chatId, [type]: fileId } : { chat_id: chatId, [type]: fileId, caption: cut(caption, 1000), parse_mode: 'HTML' });
-  if (noCaption && caption) await tg(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: caption });
+  let r = await tg(env, method, noCaption ? { chat_id: chatId, [type]: fileId } : { chat_id: chatId, [type]: fileId, caption: cut(caption, 1000), parse_mode: 'HTML' });
+  if (!r.ok) {
+    // Файлы исчезающих сообщений Telegram может не разрешать пересылать по номеру.
+    // Тогда скачиваем сам файл и загружаем его заново, как новое фото или видео.
+    const up = await reupload(env, chatId, method, type, fileId, noCaption ? null : caption);
+    if (up.ok) r = up;
+    else {
+      r = { ok: false, description: `${r.description || 'ошибка'}; повторная загрузка: ${up.description || 'ошибка'}` };
+      await setSetting(env, 'last_send_error', JSON.stringify({ type, error: r.description, at: now() }));
+    }
+  }
+  if (r.ok && noCaption && caption) await tg(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: caption });
   return r;
+}
+
+async function reupload(env, chatId, method, type, fileId, caption) {
+  const base = env.TG_API || 'https://api.telegram.org';
+  const f = await tg(env, 'getFile', { file_id: fileId });
+  if (!f.ok || !f.result || !f.result.file_path) return { ok: false, description: 'getFile: ' + (f.description || 'файл недоступен') };
+  const res = await fetch(`${base}/file/bot${env.BOT_TOKEN}/${f.result.file_path}`);
+  if (!res.ok) return { ok: false, description: 'скачивание: HTTP ' + res.status };
+  const name = f.result.file_path.split('/').pop() || type;
+  const fd = new FormData();
+  fd.append('chat_id', String(chatId));
+  fd.append(type, new File([await res.arrayBuffer()], name));
+  if (caption) { fd.append('caption', cut(caption, 1000)); fd.append('parse_mode', 'HTML'); }
+  const r = await fetch(`${base}/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', body: fd });
+  const j = await r.json().catch(() => ({ ok: false, description: 'bad response' }));
+  if (!j.ok) console.log('reupload error', method, j.description);
+  return j;
 }
 
 async function cleanup(env) {
@@ -422,6 +449,7 @@ async function api(req, url, env) {
       } : null,
       last_update: parse(await getSetting(env, 'last_update')),
       last_unknown: parse(await getSetting(env, 'last_unknown')),
+      last_send_error: parse(await getSetting(env, 'last_send_error')),
       conns: conns.map(c => ({ mine: c.user_id === owner, enabled: c.enabled, date: c.date })),
       total,
     });
@@ -442,7 +470,7 @@ async function api(req, url, env) {
     const label = { deleted: 'Удалено', edited: 'Изменено', onetime: 'Исчезающее' }[r.status] || 'Сообщение';
     const caption = `<b>${label}</b> · ${esc(r.chat_name)}` + quote(r.text);
     const res = r.file_id ? await sendMedia(env, owner, r.media, r.file_id, caption) : await tg(env, 'sendMessage', { chat_id: owner, parse_mode: 'HTML', text: cut(caption, 4000) });
-    return json({ ok: !!(res && res.ok) });
+    return json({ ok: !!(res && res.ok), error: res && !res.ok ? res.description || null : null });
   }
   if (path === '/api/delete' && req.method === 'POST') {
     const { id, all } = await req.json();
