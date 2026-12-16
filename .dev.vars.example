@@ -1,0 +1,2 @@
+BOT_TOKEN= # токен бота из @BotFather
+OWNER_ID= # ваш числовой ID в Telegram, его присылает @userinfobot

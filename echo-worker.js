@@ -1,0 +1,398 @@
+/*
+ * Kiri Echo — сервер бота (Cloudflare Worker).
+ *
+ * Что делает:
+ *  1. Telegram Business присылает сюда копию каждого сообщения из личных чатов владельца.
+ *     Мы сохраняем сообщения собеседников в базу D1 (это SQLite-база Cloudflare).
+ *  2. Когда собеседник удаляет или меняет сообщение, Telegram сообщает только номер сообщения.
+ *     Мы находим сохранённую копию и присылаем её владельцу в чат с ботом.
+ *  3. Если владелец ответит на исчезающее фото или видео, бот сохранит его и пришлёт.
+ *  4. Отдаёт архив мини-приложению Kiri → Echo (адреса /api/...).
+ *
+ * Нужно в настройках воркера:
+ *  - секрет BOT_TOKEN — токен бота из @BotFather;
+ *  - привязка D1 с именем DB;
+ *  - необязательно: переменная OWNER_ID — ваш числовой ID в Telegram. Тогда бот работает только с вами.
+ * Таблицы создаются сами при первом запуске, а бот подключается к серверу при первом открытии его адреса.
+ */
+
+const KEEP_DAYS = 30; // обычные сообщения храним 30 дней; удалённые, изменённые и исчезающие — пока не удалите сами
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    if (req.method === 'OPTIONS') return withCors(new Response(null, { status: 204 }));
+    try {
+      if (!env.BOT_TOKEN) return page('Не задан секрет BOT_TOKEN. Добавьте его в Settings → Variables and Secrets.', 500);
+      if (!env.DB) return page('Не подключена база. Добавьте привязку D1 с именем DB в Settings → Bindings.', 500);
+      await ensureSchema(env);
+      if (url.pathname !== '/webhook') await ensureWebhook(url.origin, env);
+
+      if (url.pathname === '/webhook' && req.method === 'POST') return await webhook(req, env);
+      if (url.pathname === '/setup') return await setup(url, env);
+      if (url.pathname.startsWith('/api/')) return withCors(await api(req, url, env));
+      return await setup(url, env);
+    } catch (e) {
+      console.log('error', e && e.stack || e);
+      const body = { error: String(e && e.message || e) };
+      return url.pathname.startsWith('/api/') ? withCors(json(body, 500)) : page('Ошибка: ' + body.error, 500);
+    }
+  },
+};
+
+/* ================= База ================= */
+
+let schemaReady = false;
+async function ensureSchema(env) {
+  if (schemaReady) return;
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS conns (id TEXT PRIMARY KEY, user_id INTEGER, enabled INTEGER, date INTEGER)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS msgs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL,
+      chat_name TEXT, from_name TEXT,
+      text TEXT, old_text TEXT, media TEXT, file_id TEXT,
+      date INTEGER, status TEXT NOT NULL DEFAULT 'normal', changed_at INTEGER,
+      UNIQUE (owner_id, chat_id, msg_id))`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS msgs_list ON msgs (owner_id, status, changed_at)`),
+  ]);
+  schemaReady = true;
+}
+
+async function getSetting(env, k) {
+  const r = await env.DB.prepare('SELECT v FROM settings WHERE k = ?').bind(k).first();
+  return r ? r.v : null;
+}
+async function setSetting(env, k, v) {
+  await env.DB.prepare('INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, String(v)).run();
+}
+// Владелец бота: из настройки OWNER_ID, если она задана, иначе тот, кто первым подключил бота.
+async function getOwner(env) {
+  if (env.OWNER_ID && Number(env.OWNER_ID)) return Number(env.OWNER_ID);
+  return Number(await getSetting(env, 'owner_id')) || null;
+}
+async function getConn(env, id) {
+  if (!id) return null;
+  return env.DB.prepare('SELECT * FROM conns WHERE id = ?').bind(id).first();
+}
+async function getRow(env, owner, chat, msgId) {
+  return env.DB.prepare('SELECT * FROM msgs WHERE owner_id = ? AND chat_id = ? AND msg_id = ?').bind(owner, chat, msgId).first();
+}
+
+/* ================= Telegram ================= */
+
+async function tg(env, method, body) {
+  const base = env.TG_API || 'https://api.telegram.org';
+  const r = await fetch(`${base}/bot${env.BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  const j = await r.json().catch(() => ({ ok: false, description: 'bad response' }));
+  if (!j.ok) console.log('telegram error', method, j.description);
+  return j;
+}
+
+// Секрет, по которому мы узнаём, что запрос на /webhook пришёл именно от Telegram.
+async function webhookSecret(env) {
+  const d = await crypto.subtle.digest('SHA-256', enc('kiri-echo:' + env.BOT_TOKEN));
+  return hex(d).slice(0, 48);
+}
+
+// Сообщаем Telegram, куда присылать сообщения. Делается само при первом открытии адреса сервера
+// и повторяется, только если адрес сервера сменился.
+let hookChecked = false;
+async function ensureWebhook(origin, env, force) {
+  if (hookChecked && !force) return true;
+  if (!force && await getSetting(env, 'hook_url') === `${origin}/webhook`) { hookChecked = true; return true; }
+  const me = await tg(env, 'getMe');
+  if (!me.ok) return me;
+  await setSetting(env, 'bot_username', me.result.username);
+  const hook = await tg(env, 'setWebhook', {
+    url: `${origin}/webhook`,
+    secret_token: await webhookSecret(env),
+    allowed_updates: ['message', 'business_connection', 'business_message', 'edited_business_message', 'deleted_business_messages'],
+  });
+  if (!hook.ok) return hook;
+  await setSetting(env, 'hook_url', `${origin}/webhook`);
+  await setSetting(env, 'origin', origin);
+  hookChecked = true;
+  return true;
+}
+
+async function setup(url, env) {
+  const me = await tg(env, 'getMe');
+  if (!me.ok) return page('Telegram не принял токен. Проверьте секрет BOT_TOKEN: ' + (me.description || ''), 500);
+  const hook = await ensureWebhook(url.origin, env, url.pathname === '/setup');
+  if (hook !== true) return page('Не удалось подключить сервер к боту: ' + (hook.description || ''), 500);
+  const lines = [
+    `Готово. Бот @${me.result.username} подключён к этому серверу.`,
+    '',
+    me.result.can_connect_to_business
+      ? 'Бизнес-режим у бота включён.'
+      : 'ВНИМАНИЕ: у бота выключен бизнес-режим. Откройте @BotFather → ваш бот → Bot Settings → Business Mode → Turn on.',
+    '',
+    `Адрес сервера для Kiri → Echo: ${url.origin}`,
+  ];
+  return page(lines.join('\n'));
+}
+
+async function webhook(req, env) {
+  if (req.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('forbidden', { status: 403 });
+  const u = await req.json();
+  try {
+    if (u.business_connection) await onConnection(u.business_connection, env);
+    else if (u.business_message) await onMessage(u.business_message, env);
+    else if (u.edited_business_message) await onEdited(u.edited_business_message, env);
+    else if (u.deleted_business_messages) await onDeleted(u.deleted_business_messages, env);
+    else if (u.message) await onBotChat(u.message, env);
+    if (Math.random() < 0.02) await cleanup(env);
+  } catch (e) {
+    // Отвечаем Telegram «принято» даже при ошибке, иначе он будет присылать то же самое снова и снова.
+    console.log('update failed', e && e.stack || e);
+  }
+  return new Response('ok');
+}
+
+/* ===== Подключение бота в «Телеграм для бизнеса» ===== */
+
+async function onConnection(c, env) {
+  const owner = await getOwner(env);
+  if (owner && owner !== c.user.id) {
+    // Бот личный: чужие подключения не сохраняем.
+    if (c.is_enabled) await tg(env, 'sendMessage', { chat_id: c.user_chat_id, text: 'Этот бот личный и уже подключён к другому аккаунту. Отключите его в настройках «Телеграм для бизнеса».' });
+    return;
+  }
+  if (!owner) await setSetting(env, 'owner_id', c.user.id);
+  await env.DB.prepare('INSERT INTO conns (id, user_id, enabled, date) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, date = excluded.date')
+    .bind(c.id, c.user.id, c.is_enabled ? 1 : 0, c.date || now()).run();
+  const text = c.is_enabled
+    ? '<b>Echo подключён.</b>\nТеперь я сохраняю сообщения из ваших личных чатов. Если собеседник удалит или изменит сообщение, я пришлю его сюда.\n\n'
+      + '<b>Исчезающие фото и видео.</b> Ответьте на такое сообщение (свайп влево, можно не открывая), и я пришлю его копию.\n\n'
+      + 'Архив: Kiri → Echo. Адрес сервера, который он попросит (нажмите, чтобы скопировать):\n'
+      + `<code>${esc(await getSetting(env, 'origin') || '')}</code>`
+    : '<b>Echo отключён.</b> Новые сообщения больше не сохраняются. Архив остался, его можно очистить в Kiri → Echo.';
+  await tg(env, 'sendMessage', { chat_id: c.user_chat_id, text, parse_mode: 'HTML' });
+}
+
+/* ===== Новое сообщение в личном чате ===== */
+
+async function onMessage(m, env) {
+  const conn = await getConn(env, m.business_connection_id);
+  if (!conn || !conn.enabled) return;
+  const owner = conn.user_id;
+
+  if (m.from && m.from.id === owner) {
+    // Владелец ответил на сообщение собеседника с медиа, которого у нас нет. Обычно это исчезающее фото или видео:
+    // такие сообщения не приходят боту сами по себе, но приходят вложенными в ответ.
+    const r = m.reply_to_message;
+    if (!r || !r.from || r.from.id === owner) return;
+    const [type, fileId] = mediaOf(r);
+    if (!fileId) return;
+    const have = await getRow(env, owner, m.chat.id, r.message_id);
+    if (have && have.file_id) return;
+    await saveMessage(env, owner, r, m.chat, 'onetime');
+    await sendMedia(env, owner, type, fileId, `<b>Исчезающее</b> · ${esc(chatName(m.chat))}` + quote(textOf(r)));
+    return;
+  }
+  await saveMessage(env, owner, m, m.chat, 'normal');
+}
+
+async function saveMessage(env, owner, m, chat, status) {
+  const [type, fileId] = mediaOf(m);
+  const changed = status === 'normal' ? null : now();
+  await env.DB.prepare(`INSERT INTO msgs (owner_id, chat_id, msg_id, chat_name, from_name, text, media, file_id, date, status, changed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner_id, chat_id, msg_id) DO UPDATE SET
+        media = excluded.media, file_id = excluded.file_id,
+        status = CASE WHEN msgs.status = 'normal' THEN excluded.status ELSE msgs.status END,
+        changed_at = COALESCE(msgs.changed_at, excluded.changed_at)`)
+    .bind(owner, chat.id, m.message_id, chatName(chat), personName(m.from), textOf(m), type, fileId, m.date || now(), status, changed).run();
+}
+
+/* ===== Собеседник изменил сообщение ===== */
+
+async function onEdited(m, env) {
+  const conn = await getConn(env, m.business_connection_id);
+  if (!conn) return;
+  const owner = conn.user_id;
+  if (m.from && m.from.id === owner) return;
+  const row = await getRow(env, owner, m.chat.id, m.message_id);
+  if (!row) { await saveMessage(env, owner, m, m.chat, 'normal'); return; } // оригинал пришёл до подключения бота: сравнить не с чем
+  const newText = textOf(m);
+  if (newText === row.text) return;
+  const [type, fileId] = mediaOf(m);
+  await env.DB.prepare(`UPDATE msgs SET old_text = COALESCE(old_text, text), text = ?, media = COALESCE(?, media), file_id = COALESCE(?, file_id),
+      status = CASE WHEN status = 'deleted' THEN status ELSE 'edited' END, changed_at = ? WHERE id = ?`)
+    .bind(newText, type, fileId, now(), row.id).run();
+  await tg(env, 'sendMessage', {
+    chat_id: owner, parse_mode: 'HTML',
+    text: cut(`<b>Изменено</b> · ${esc(row.chat_name)}\nБыло:${quote(row.text) || ' —'}\nСтало:${quote(newText) || ' —'}`, 4000),
+  });
+}
+
+/* ===== Собеседник удалил сообщения ===== */
+
+async function onDeleted(d, env) {
+  const conn = await getConn(env, d.business_connection_id);
+  if (!conn) return;
+  const owner = conn.user_id;
+  const ids = d.message_ids || [];
+  const rows = [];
+  for (let i = 0; i < ids.length; i += 90) {
+    const part = ids.slice(i, i + 90);
+    const q = `SELECT * FROM msgs WHERE owner_id = ? AND chat_id = ? AND msg_id IN (${part.map(() => '?').join(',')}) AND status != 'deleted' ORDER BY msg_id`;
+    const res = await env.DB.prepare(q).bind(owner, d.chat.id, ...part).all();
+    rows.push(...res.results);
+  }
+  if (!rows.length) return; // этих сообщений у нас нет: они пришли до подключения бота или были сообщениями владельца
+
+  const t = now();
+  await env.DB.batch(rows.map(r => env.DB.prepare(`UPDATE msgs SET status = 'deleted', changed_at = ? WHERE id = ?`).bind(t, r.id)));
+
+  const who = esc(rows[0].chat_name || chatName(d.chat));
+  const texts = rows.filter(r => !r.file_id && r.text);
+  const files = rows.filter(r => r.file_id);
+  if (texts.length) {
+    const head = `<b>Удалено</b> · ${who}` + (texts.length > 1 ? ` · ${texts.length} сообщ.` : '');
+    let body = head;
+    for (const r of texts) {
+      const piece = quote(r.text);
+      if ((body + piece).length > 3900) { await tg(env, 'sendMessage', { chat_id: owner, parse_mode: 'HTML', text: body }); body = head; }
+      body += piece;
+    }
+    await tg(env, 'sendMessage', { chat_id: owner, parse_mode: 'HTML', text: body });
+  }
+  for (const r of files.slice(0, 10)) await sendMedia(env, owner, r.media, r.file_id, `<b>Удалено</b> · ${who}` + quote(r.text));
+  if (files.length > 10) await tg(env, 'sendMessage', { chat_id: owner, text: `И ещё ${files.length - 10} вложений. Они в архиве: Kiri → Echo.` });
+}
+
+/* ===== Сообщения боту в его собственном чате ===== */
+
+async function onBotChat(m, env) {
+  if (!m.chat || m.chat.type !== 'private' || !m.text) return;
+  const owner = await getOwner(env);
+  let text;
+  if (owner && owner === m.from.id) {
+    const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(m.from.id).first();
+    text = (on ? 'Echo работает и сохраняет ваши личные чаты. Архив: Kiri → Echo.' : 'Echo сейчас отключён. Чтобы включить, добавьте меня в Настройки → Телеграм для бизнеса → Чат-боты.')
+      + `\n\nАдрес сервера для Kiri → Echo (нажмите, чтобы скопировать):\n<code>${esc(await getSetting(env, 'origin') || '')}</code>`;
+  } else if (owner) {
+    text = 'Этот бот личный.';
+  } else {
+    text = 'Echo сохраняет удалённые, изменённые и исчезающие сообщения из ваших личных чатов.\n\n'
+      + 'Как включить: Настройки → Телеграм для бизнеса → Чат-боты → добавьте этого бота. Нужен Telegram Premium.';
+  }
+  await tg(env, 'sendMessage', { chat_id: m.chat.id, text, parse_mode: 'HTML' });
+}
+
+async function sendMedia(env, chatId, type, fileId, caption) {
+  const method = { photo: 'sendPhoto', video: 'sendVideo', animation: 'sendAnimation', voice: 'sendVoice', video_note: 'sendVideoNote', audio: 'sendAudio', document: 'sendDocument', sticker: 'sendSticker' }[type];
+  if (!method) return tg(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: caption });
+  const noCaption = type === 'video_note' || type === 'sticker';
+  const r = await tg(env, method, noCaption ? { chat_id: chatId, [type]: fileId } : { chat_id: chatId, [type]: fileId, caption: cut(caption, 1000), parse_mode: 'HTML' });
+  if (noCaption && caption) await tg(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: caption });
+  return r;
+}
+
+async function cleanup(env) {
+  await env.DB.prepare(`DELETE FROM msgs WHERE status = 'normal' AND date < ?`).bind(now() - KEEP_DAYS * 86400).run();
+}
+
+/* ================= API для мини-приложения ================= */
+
+async function api(req, url, env) {
+  const user = await checkInitData(req.headers.get('X-Init-Data'), env.BOT_TOKEN);
+  if (!user) return json({ error: 'auth' }, 401);
+  const owner = await getOwner(env);
+  const bot = await getSetting(env, 'bot_username');
+  const path = url.pathname;
+
+  if (path === '/api/state') {
+    if (owner !== user.id) return json({ bot, connected: false, foreign: !!owner });
+    const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(owner).first();
+    const c = await env.DB.prepare(`SELECT status, COUNT(*) AS n FROM msgs WHERE owner_id = ? GROUP BY status`).bind(owner).all();
+    const counts = { deleted: 0, edited: 0, onetime: 0, normal: 0 };
+    for (const r of c.results) counts[r.status] = r.n;
+    return json({ bot, connected: !!on, owner: true, counts, keepDays: KEEP_DAYS });
+  }
+  if (owner !== user.id) return json({ error: 'not_owner' }, 403);
+
+  if (path === '/api/list') {
+    const kind = ['deleted', 'edited', 'onetime'].includes(url.searchParams.get('kind')) ? url.searchParams.get('kind') : 'deleted';
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const res = await env.DB.prepare(`SELECT id, chat_name, text, old_text, media, file_id IS NOT NULL AS has_file, date, changed_at
+        FROM msgs WHERE owner_id = ? AND status = ? ORDER BY changed_at DESC, id DESC LIMIT 40 OFFSET ?`)
+      .bind(owner, kind, offset).all();
+    return json({ items: res.results });
+  }
+  if (path === '/api/send' && req.method === 'POST') {
+    const { id } = await req.json();
+    const r = await env.DB.prepare('SELECT * FROM msgs WHERE id = ? AND owner_id = ?').bind(id, owner).first();
+    if (!r) return json({ error: 'not_found' }, 404);
+    const label = { deleted: 'Удалено', edited: 'Изменено', onetime: 'Исчезающее' }[r.status] || 'Сообщение';
+    const caption = `<b>${label}</b> · ${esc(r.chat_name)}` + quote(r.text);
+    const res = r.file_id ? await sendMedia(env, owner, r.media, r.file_id, caption) : await tg(env, 'sendMessage', { chat_id: owner, parse_mode: 'HTML', text: cut(caption, 4000) });
+    return json({ ok: !!(res && res.ok) });
+  }
+  if (path === '/api/delete' && req.method === 'POST') {
+    const { id, all } = await req.json();
+    if (all) await env.DB.prepare('DELETE FROM msgs WHERE owner_id = ?').bind(owner).run();
+    else await env.DB.prepare('DELETE FROM msgs WHERE id = ? AND owner_id = ?').bind(id, owner).run();
+    return json({ ok: true });
+  }
+  return json({ error: 'not_found' }, 404);
+}
+
+// Проверка подписи Telegram: мини-приложение присылает initData, подписанные токеном бота.
+// Подделать их без токена нельзя, так мы узнаём, кто открыл архив.
+async function checkInitData(raw, token) {
+  if (!raw) return null;
+  const p = new URLSearchParams(raw);
+  const hash = p.get('hash');
+  if (!hash) return null;
+  p.delete('hash');
+  const dcs = [...p.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k}=${v}`).join('\n');
+  const secret = await hmac(enc('WebAppData'), enc(token));
+  if (hex(await hmac(secret, enc(dcs))) !== hash) return null;
+  if (now() - Number(p.get('auth_date')) > 2 * 86400) return null;
+  try { return JSON.parse(p.get('user')); } catch { return null; }
+}
+
+/* ================= Мелочи ================= */
+
+function mediaOf(m) {
+  if (m.photo && m.photo.length) return ['photo', m.photo[m.photo.length - 1].file_id];
+  for (const t of ['video', 'animation', 'voice', 'video_note', 'audio', 'document', 'sticker']) if (m[t]) return [t, m[t].file_id];
+  return [null, null];
+}
+function textOf(m) {
+  if (m.text || m.caption) return m.text || m.caption;
+  if (m.location) return '[геопозиция]';
+  if (m.contact) return '[контакт]';
+  if (m.poll) return '[опрос] ' + (m.poll.question || '');
+  if (m.sticker) return m.sticker.emoji || '';
+  return '';
+}
+function personName(u) { return u ? [u.first_name, u.last_name].filter(Boolean).join(' ') || (u.username ? '@' + u.username : '') : ''; }
+function chatName(c) { return c ? [c.first_name, c.last_name].filter(Boolean).join(' ') || c.title || (c.username ? '@' + c.username : 'Собеседник') : 'Собеседник'; }
+function esc(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function quote(s) { return s ? `\n<blockquote>${esc(s.length > 3000 ? s.slice(0, 3000) + '…' : s)}</blockquote>` : ''; }
+function cut(s, n) { return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+function now() { return Math.floor(Date.now() / 1000); }
+function enc(s) { return new TextEncoder().encode(s); }
+function hex(buf) { return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join(''); }
+async function hmac(keyBytes, data) {
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, data));
+}
+function json(obj, status = 200) { return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json; charset=utf-8' } }); }
+function page(text, status = 200) { return new Response(text, { status, headers: { 'content-type': 'text/plain; charset=utf-8' } }); }
+function withCors(res) {
+  const h = new Headers(res.headers);
+  h.set('Access-Control-Allow-Origin', '*');
+  h.set('Access-Control-Allow-Headers', 'X-Init-Data, Content-Type');
+  h.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  return new Response(res.body, { status: res.status, headers: h });
+}

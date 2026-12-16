@@ -1,0 +1,24 @@
+{
+  "name": "kiri-echo",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "BOT_TOKEN": {
+        "description": "Токен бота Kiri из **@BotFather** (`/mybots` → ваш бот → **API Token**). Вид: `1234567890:AA…`"
+      },
+      "OWNER_ID": {
+        "description": "Ваш числовой ID в Telegram. Напишите **@userinfobot**, он ответит строкой `Id: 123456789`. Вставьте только цифры. Тогда бот будет работать только с вами."
+      },
+      "DB": {
+        "description": "База для сохранённых сообщений. Оставьте как есть: она создастся сама."
+      }
+    }
+  }
+}

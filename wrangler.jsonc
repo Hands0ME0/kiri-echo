@@ -1,0 +1,11 @@
+// Настройки сервера Echo для Cloudflare. Кнопка «Deploy to Cloudflare» читает этот файл
+// и сама создаёт базу D1: у базы нет database_id, поэтому Cloudflare создаст новую.
+{
+  "name": "kiri-echo",
+  "main": "echo-worker.js",
+  "compatibility_date": "2025-06-01",
+  "observability": { "enabled": true },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "kiri-echo","database_id": "5f35ec2d-d224-4fbe-a047-03acb85690ec" }
+  ]
+}
