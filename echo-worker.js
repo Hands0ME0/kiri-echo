@@ -56,6 +56,9 @@ async function ensureSchema(env) {
       date INTEGER, status TEXT NOT NULL DEFAULT 'normal', changed_at INTEGER,
       UNIQUE (owner_id, chat_id, msg_id))`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS msgs_list ON msgs (owner_id, status, changed_at)`),
+    // Близкие, которых владелец пригласил. У каждого свой архив: сообщения хранятся по owner_id.
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS members (user_id INTEGER PRIMARY KEY, name TEXT, added_at INTEGER)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS invites (code TEXT PRIMARY KEY, created_at INTEGER, used_by INTEGER, used_at INTEGER)`),
   ]);
   schemaReady = true;
 }
@@ -72,6 +75,15 @@ async function getOwner(env) {
   if (env.OWNER_ID && Number(env.OWNER_ID)) return Number(env.OWNER_ID);
   return Number(await getSetting(env, 'owner_id')) || null;
 }
+// Кому можно пользоваться ботом: владельцу и приглашённым.
+async function isAllowed(env, userId) {
+  if (!userId) return false;
+  if (userId === await getOwner(env)) return true;
+  return !!(await env.DB.prepare('SELECT 1 FROM members WHERE user_id = ?').bind(userId).first());
+}
+const INVITE_TTL = 24 * 3600; // приглашение действует сутки и только один раз
+const MAX_MEMBERS = 10;
+
 // Подключение по его номеру. Если сервер его не знает (например, Telegram прислал сигнал о подключении,
 // когда сервер ещё не работал), спрашиваем у Telegram и записываем.
 async function getConn(env, id) {
@@ -170,11 +182,11 @@ async function webhook(req, env) {
 
 async function onConnection(c, env) {
   const owner = await getOwner(env);
-  if (owner && owner !== c.user.id) {
+  if (owner && !(await isAllowed(env, c.user.id))) {
     // Бот личный: чужое подключение помечаем как заблокированное (enabled = -1), его сообщения не сохраняем.
     await env.DB.prepare('INSERT INTO conns (id, user_id, enabled, date) VALUES (?, ?, -1, ?) ON CONFLICT(id) DO UPDATE SET enabled = -1')
       .bind(c.id, c.user.id, c.date || now()).run();
-    if (c.is_enabled) await tg(env, 'sendMessage', { chat_id: c.user_chat_id, text: 'Этот бот личный и уже подключён к другому аккаунту. Отключите его в Настройки → Автоматизация чатов.' });
+    if (c.is_enabled) await tg(env, 'sendMessage', { chat_id: c.user_chat_id, text: 'Этот бот личный. Подключиться можно только по приглашению владельца. Отключите бота в Настройки → Автоматизация чатов.' });
     return;
   }
   if (!owner) await setSetting(env, 'owner_id', c.user.id);
@@ -281,18 +293,46 @@ async function onDeleted(d, env) {
   if (files.length > 10) await tg(env, 'sendMessage', { chat_id: owner, text: `И ещё ${files.length - 10} вложений. Они в архиве: Kiri → Echo.` });
 }
 
+/* ===== Приглашения ===== */
+
+async function acceptInvite(env, m, code) {
+  const reply = text => tg(env, 'sendMessage', { chat_id: m.chat.id, text, parse_mode: 'HTML' });
+  const user = m.from;
+  if (await isAllowed(env, user.id)) return reply('У вас уже есть доступ к Echo. Подключение: Настройки → Автоматизация чатов → этот бот.');
+  const inv = await env.DB.prepare('SELECT * FROM invites WHERE code = ?').bind(code).first();
+  if (!inv || inv.used_by || now() - inv.created_at > INVITE_TTL) return reply('Это приглашение недействительно: его уже использовали или прошли сутки. Попросите новое.');
+  const count = (await env.DB.prepare('SELECT COUNT(*) AS n FROM members').first()).n;
+  if (count >= MAX_MEMBERS) return reply('Мест больше нет. Попросите владельца освободить место.');
+  const name = personName(user) || 'Без имени';
+  await env.DB.batch([
+    env.DB.prepare('UPDATE invites SET used_by = ?, used_at = ? WHERE code = ?').bind(user.id, now(), code),
+    env.DB.prepare('INSERT INTO members (user_id, name, added_at) VALUES (?, ?, ?)').bind(user.id, name, now()),
+    // Если человек уже добавлял бота до приглашения, его подключение было отклонено. Забываем его:
+    // при следующем сообщении сервер спросит Telegram заново и подключит уже как своего.
+    env.DB.prepare('DELETE FROM conns WHERE user_id = ? AND enabled = -1').bind(user.id),
+  ]);
+  await reply('<b>Приглашение принято.</b> Теперь Echo будет сохранять удалённые и изменённые сообщения из ваших личных чатов. '
+    + 'Ваш архив видите только вы.\n\n'
+    + '<b>Осталось:</b>\n1. Обновите Телеграм до последней версии.\n2. Настройки → <b>Автоматизация чатов</b> → добавьте этого бота. '
+    + 'Если он там уже есть, удалите и добавьте заново.\n3. Я пришлю «Echo подключён» и адрес для архива в Kiri → Echo.');
+  const owner = await getOwner(env);
+  if (owner) await tg(env, 'sendMessage', { chat_id: owner, parse_mode: 'HTML', text: `${esc(name)} принял(а) приглашение в Echo.` });
+}
+
 /* ===== Сообщения боту в его собственном чате ===== */
 
 async function onBotChat(m, env) {
   if (!m.chat || m.chat.type !== 'private' || !m.text) return;
   const owner = await getOwner(env);
+  const invite = /^\/start\s+inv_([A-Za-z0-9]+)/.exec(m.text);
+  if (invite) return acceptInvite(env, m, invite[1]);
   let text;
-  if (owner && owner === m.from.id) {
+  if (owner && await isAllowed(env, m.from.id)) {
     const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(m.from.id).first();
     text = (on ? 'Echo работает и сохраняет ваши личные чаты. Архив: Kiri → Echo.' : 'Echo сейчас отключён. Чтобы включить, добавьте меня в Настройки → Автоматизация чатов.')
       + `\n\nАдрес сервера для Kiri → Echo (нажмите, чтобы скопировать):\n<code>${esc(await getSetting(env, 'origin') || '')}</code>`;
   } else if (owner) {
-    text = 'Этот бот личный.';
+    text = 'Этот бот личный. Подключиться можно только по приглашению владельца.';
   } else {
     text = 'Echo сохраняет удалённые, изменённые и исчезающие сообщения из ваших личных чатов.\n\n'
       + 'Как включить: Настройки → Автоматизация чатов → добавьте этого бота.';
@@ -318,28 +358,59 @@ async function cleanup(env) {
 async function api(req, url, env) {
   const user = await checkInitData(req.headers.get('X-Init-Data'), env.BOT_TOKEN);
   if (!user) return json({ error: 'auth' }, 401);
-  const owner = await getOwner(env);
+  const admin = await getOwner(env);
   const bot = await getSetting(env, 'bot_username');
   const path = url.pathname;
+  const allowed = await isAllowed(env, user.id);
+  const owner = user.id; // у каждого свой архив
+  const isAdmin = !!admin && admin === user.id;
 
   if (path === '/api/state') {
-    if (owner !== user.id) return json({ bot, connected: false, foreign: !!owner });
+    if (!allowed) return json({ bot, connected: false, foreign: !!admin });
     const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(owner).first();
     const c = await env.DB.prepare(`SELECT status, COUNT(*) AS n FROM msgs WHERE owner_id = ? GROUP BY status`).bind(owner).all();
     const counts = { deleted: 0, edited: 0, onetime: 0, normal: 0 };
     for (const r of c.results) counts[r.status] = r.n;
-    return json({ bot, connected: !!on, owner: true, counts, keepDays: KEEP_DAYS });
+    return json({ bot, connected: !!on, owner: true, admin: isAdmin, counts, keepDays: KEEP_DAYS });
   }
-  if (owner !== user.id) return json({ error: 'not_owner' }, 403);
+  if (!allowed) return json({ error: 'not_owner' }, 403);
+
+  if (path === '/api/members') {
+    if (!isAdmin) return json({ error: 'not_admin' }, 403);
+    const res = await env.DB.prepare(`SELECT m.user_id, m.name, m.added_at, EXISTS (SELECT 1 FROM conns c WHERE c.user_id = m.user_id AND c.enabled = 1) AS connected
+        FROM members m ORDER BY m.added_at`).all();
+    return json({ members: res.results, max: MAX_MEMBERS });
+  }
+  if (path === '/api/invite' && req.method === 'POST') {
+    if (!isAdmin) return json({ error: 'not_admin' }, 403);
+    const code = hex(crypto.getRandomValues(new Uint8Array(12)));
+    await env.DB.prepare('INSERT INTO invites (code, created_at) VALUES (?, ?)').bind(code, now()).run();
+    await env.DB.prepare('DELETE FROM invites WHERE used_by IS NULL AND created_at < ?').bind(now() - INVITE_TTL).run();
+    return json({ link: `https://t.me/${bot}?start=inv_${code}`, hours: INVITE_TTL / 3600 });
+  }
+  if (path === '/api/members/remove' && req.method === 'POST') {
+    if (!isAdmin) return json({ error: 'not_admin' }, 403);
+    const { user_id } = await req.json();
+    if (!user_id || user_id === admin) return json({ error: 'bad_user' }, 400);
+    // Убираем доступ и стираем его архив: это его личные данные.
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM members WHERE user_id = ?').bind(user_id),
+      env.DB.prepare('UPDATE conns SET enabled = -1 WHERE user_id = ?').bind(user_id),
+      env.DB.prepare('DELETE FROM msgs WHERE owner_id = ?').bind(user_id),
+    ]);
+    await tg(env, 'sendMessage', { chat_id: user_id, text: 'Владелец бота закрыл вам доступ к Echo. Ваш архив удалён. Отключите бота в Настройки → Автоматизация чатов.' });
+    return json({ ok: true });
+  }
 
   if (path === '/api/rehook' && req.method === 'POST') {
+    if (!isAdmin) return json({ error: 'not_admin' }, 403);
     const r = await ensureWebhook(url.origin, env, true);
     return json({ ok: r === true, error: r === true ? null : r.description || 'error' });
   }
   if (path === '/api/diag') {
     const [me, wh] = await Promise.all([tg(env, 'getMe'), tg(env, 'getWebhookInfo')]);
-    const conns = (await env.DB.prepare('SELECT user_id, enabled, date FROM conns ORDER BY date DESC').all()).results;
-    const total = (await env.DB.prepare('SELECT COUNT(*) AS n FROM msgs').first()).n;
+    const conns = (await env.DB.prepare('SELECT user_id, enabled, date FROM conns WHERE user_id = ? OR (? AND enabled = -1) ORDER BY date DESC').bind(owner, isAdmin ? 1 : 0).all()).results;
+    const total = (await env.DB.prepare('SELECT COUNT(*) AS n FROM msgs WHERE owner_id = ?').bind(owner).first()).n;
     const parse = v => { try { return JSON.parse(v); } catch { return null; } };
     return json({
       secretary: me.ok ? !!me.result.can_connect_to_business : null,
