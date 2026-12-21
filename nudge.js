@@ -149,7 +149,7 @@ export function parseWhen(text, nowMs, tz, opts = {}) {
   let day = null;
   if (new RegExp(W + 'послезавтра' + WE).test(s)) day = { add: 2 };
   else if (new RegExp(W + 'завтра' + WE).test(s)) day = { add: 1 };
-  else if (new RegExp(W + '(сегодня|сейчас|сегодняшн)' + WE).test(s)) day = { add: 0, today: true };
+  else if (new RegExp(W + '(сегодня|сегодняшн)' + WE).test(s)) day = { add: 0, today: true };
   if (!day) {
     m = new RegExp(W + '(\\d{1,2})\\s+' + MONTH_RE + WE).exec(s);
     if (m) {
@@ -175,6 +175,8 @@ export function parseWhen(text, nowMs, tz, opts = {}) {
   if (!day && rel) day = { add: rel.days };
 
   if (!day && !time) return null;
+  // «Сегодня» без часа в переписке слишком расплывчато («иду гулять сегодня»): напоминание не ставим.
+  if (opts.strict && !explicit && !time && day && day.today) return null;
   // Без слова-договорённости «в 10» в одиночку слишком часто бывает не про встречу.
   if (opts.strict && !explicit && time && !time.sure && !day && !CUE.test(s)) return null;
 
