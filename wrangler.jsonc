@@ -5,6 +5,8 @@
   "main": "echo-worker.js",
   "compatibility_date": "2025-06-01",
   "observability": { "enabled": true },
+  // Будильник для Nudge: раз в минуту сервер проверяет, каким напоминаниям пора.
+  "triggers": { "crons": ["* * * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "kiri-echo","database_id": "5f35ec2d-d224-4fbe-a047-03acb85690ec" }
   ]

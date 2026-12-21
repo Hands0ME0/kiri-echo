@@ -14,7 +14,13 @@
  *  - привязка D1 с именем DB;
  *  - необязательно: переменная OWNER_ID — ваш числовой ID в Telegram. Тогда бот работает только с вами.
  * Таблицы создаются сами при первом запуске, а бот подключается к серверу при первом открытии его адреса.
+ *
+ * Здесь же живёт Nudge (файл nudge.js): напоминания из переписки. Telegram разрешает подключить
+ * в «Автоматизацию чатов» только одного бота, поэтому Echo и Nudge получают сообщения через одно подключение.
+ * Раз в минуту Cloudflare будит сервер (Cron Trigger в wrangler.jsonc), и Nudge присылает напоминания.
  */
+
+import { NUDGE_SCHEMA, nudgeOnOwnMessage, nudgeOnOwnEdit, nudgeOnDeleted, nudgeOnBotChat, nudgeCallback, nudgeTick, nudgeApi } from './nudge.js';
 
 const KEEP_DAYS = 30; // обычные сообщения храним 30 дней; удалённые, изменённые и исчезающие — пока не удалите сами
 
@@ -28,7 +34,11 @@ export default {
       await ensureSchema(env);
       if (url.pathname !== '/webhook') await ensureWebhook(url.origin, env);
 
-      if (url.pathname === '/webhook' && req.method === 'POST') return await webhook(req, env);
+      if (url.pathname === '/webhook' && req.method === 'POST') {
+        // Заодно проверяем напоминания: на случай, если будильник Cloudflare ещё не включился.
+        ctx.waitUntil(safe('nudge tick', () => nudgeTick(env, H)));
+        return await webhook(req, env);
+      }
       if (url.pathname === '/setup') return await setup(url, env);
       if (url.pathname.startsWith('/api/')) return withCors(await api(req, url, env));
       return await setup(url, env);
@@ -38,7 +48,19 @@ export default {
       return url.pathname.startsWith('/api/') ? withCors(json(body, 500)) : page('Ошибка: ' + body.error, 500);
     }
   },
+  // Будильник Cloudflare: раз в минуту присылаем напоминания, которым пора.
+  async scheduled(event, env, ctx) {
+    if (!env.BOT_TOKEN || !env.DB) return;
+    await ensureSchema(env);
+    await setSetting(env, 'nudge_tick', now());
+    await nudgeTick(env, H);
+  },
 };
+
+// То, что нужно модулю Nudge от сервера.
+const H = { tg: (...a) => tg(...a), json: (...a) => json(...a), chatName: c => chatName(c), getSetting: (...a) => getSetting(...a) };
+// Ошибка в Nudge не должна ломать Echo.
+async function safe(what, fn) { try { return await fn(); } catch (e) { console.log(what + ' failed', e && e.stack || e); } }
 
 /* ================= База ================= */
 
@@ -62,6 +84,7 @@ async function ensureSchema(env) {
     // Настройки уведомлений: общий режим и правила для отдельных людей. У каждого свои.
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS prefs (owner_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'all')`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS rules (owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, chat_name TEXT, rule TEXT NOT NULL, PRIMARY KEY (owner_id, chat_id))`),
+    ...NUDGE_SCHEMA.map(q => env.DB.prepare(q)),
   ]);
   // Новая колонка: 1 — сообщение владельца (нужно для контекста). В старой базе её нет, добавляем один раз.
   try { await env.DB.prepare(`ALTER TABLE msgs ADD COLUMN from_me INTEGER NOT NULL DEFAULT 0`).run(); } catch (e) { /* уже есть */ }
@@ -174,6 +197,7 @@ async function webhook(req, env) {
     else if (u.edited_business_message) await onEdited(u.edited_business_message, env);
     else if (u.deleted_business_messages) await onDeleted(u.deleted_business_messages, env);
     else if (u.message) await onBotChat(u.message, env);
+    else if (u.callback_query) await safe('nudge button', () => nudgeCallback(env, H, u.callback_query));
     else await setSetting(env, 'last_unknown', JSON.stringify({ kind, at: now() }));
     if (Math.random() < 0.02) await cleanup(env);
   } catch (e) {
@@ -213,6 +237,7 @@ async function onMessage(m, env) {
   if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
   const mine = !!(m.from && m.from.id === owner);
+  if (mine) await safe('nudge message', () => nudgeOnOwnMessage(env, H, owner, m)); // Nudge: «договорились в 10»
 
   if (mine) {
     // Владелец ответил на сообщение собеседника с медиа, которого у нас нет. Обычно это исчезающее фото или видео:
@@ -271,6 +296,7 @@ async function onEdited(m, env) {
   const conn = await getConn(env, m.business_connection_id);
   if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
+  if (m.from && m.from.id === owner) await safe('nudge edit', () => nudgeOnOwnEdit(env, H, owner, m)); // Nudge: «в 10» → «в 11»
   if ((await getRule(env, owner, m.chat.id)) === 'ignore') return;
   const mine = !!(m.from && m.from.id === owner);
   const row = await getRow(env, owner, m.chat.id, m.message_id);
@@ -300,6 +326,7 @@ async function onDeleted(d, env) {
   if (!conn || conn.enabled !== 1) return;
   const owner = conn.user_id;
   const ids = d.message_ids || [];
+  await safe('nudge delete', () => nudgeOnDeleted(env, H, owner, d.chat.id, ids)); // Nudge: сообщение удалено — напоминание не нужно
   const rows = [];
   for (let i = 0; i < ids.length; i += 90) {
     const part = ids.slice(i, i + 90);
@@ -367,6 +394,7 @@ async function onBotChat(m, env) {
   const owner = await getOwner(env);
   const invite = /^\/start\s+inv_([A-Za-z0-9]+)/.exec(m.text);
   if (invite) return acceptInvite(env, m, invite[1]);
+  if (owner && await isAllowed(env, m.from.id) && await safe('nudge bot chat', () => nudgeOnBotChat(env, H, m.from.id, m))) return;
   let text;
   if (owner && await isAllowed(env, m.from.id)) {
     const on = await env.DB.prepare('SELECT 1 FROM conns WHERE user_id = ? AND enabled = 1').bind(m.from.id).first();
@@ -442,6 +470,7 @@ async function api(req, url, env) {
     return json({ bot, connected: !!on, owner: true, admin: isAdmin, counts, keepDays: KEEP_DAYS });
   }
   if (!allowed) return json({ error: 'not_owner' }, 403);
+  if (path.startsWith('/api/nudge/')) return nudgeApi(req, url, env, H, user);
 
   if (path === '/api/members') {
     if (!isAdmin) return json({ error: 'not_admin' }, 403);
